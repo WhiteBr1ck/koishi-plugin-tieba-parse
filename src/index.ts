@@ -1,12 +1,14 @@
 import { Context, Schema, h } from 'koishi'
-import { Page } from 'puppeteer-core'
 import type {} from 'koishi-plugin-puppeteer'
+
+type Page = Awaited<ReturnType<Context['puppeteer']['page']>>
 
 export const name = 'tieba-parser-final'
 
 export const using = ['puppeteer']
 
 type ResolvedFrontend = 'old' | 'new'
+type FrontendMode = 'new' | 'old'
 
 type ParseOptions = Pick<Config, 'showTitle' | 'extractFirstPostText' | 'extractFirstPostImages' | 'extractFirstPostVideo'>
 
@@ -28,6 +30,7 @@ interface FrontendStrategy {
 // 插件配置项
 export interface Config {
   debugMode: boolean
+  frontendMode: FrontendMode
   width: number
   screenshotHeight: number
   showTitle: boolean
@@ -39,6 +42,10 @@ export interface Config {
 
 export const Config: Schema<Config> = Schema.intersect([
   Schema.object({
+    frontendMode: Schema.union([
+      Schema.const('new').description('优先新版界面（解析失败自动回退旧版）'),
+      Schema.const('old').description('优先旧版界面（切回旧版失败自动回退新版）'),
+    ]).default('new').description('选择优先使用的贴吧前端界面，任一模式失败时会自动回退到另一模式。'),
     width: Schema.number().default(800).description('截图的默认宽度（像素）。'),
     screenshotHeight: Schema.number().default(0).description('设置截图的最大高度（像素）。设置为 0 则代表不限制高度，截取帖子第一页的所有内容。'),
     showTitle: Schema.boolean().default(true).description('是否在截图上方显示帖子标题。'),
@@ -372,7 +379,28 @@ async function switchToOldFrontend(page: Page, logger: ReturnType<Context['logge
   return switched
 }
 
-async function scrollPageForLazyContent(page: Page) {
+async function waitForContainerImages(page: Page, selector: string) {
+  await page.evaluate(async (selector) => {
+    const root = document.querySelector(selector)
+    if (!root) return
+    const imgs = Array.from(root.querySelectorAll('img'))
+    await Promise.all(imgs.map((img) => {
+      if (img.complete) return Promise.resolve()
+      return new Promise((resolve) => {
+        img.addEventListener('load', resolve, { once: true })
+        img.addEventListener('error', resolve, { once: true })
+        setTimeout(resolve, 2000)
+      })
+    }))
+  }, selector)
+}
+
+async function scrollPageForLazyContent(page: Page, mode: ResolvedFrontend) {
+  if (mode === 'new') {
+    await waitForContainerImages(page, '.center-content .pb-content-wrap')
+    return
+  }
+
   await page.evaluate(async () => {
     let lastHeight = -1
     let currentHeight = 0
@@ -391,29 +419,111 @@ async function scrollPageForLazyContent(page: Page) {
   await wait(100)
 }
 
-async function captureContentScreenshot(page: Page, strategy: FrontendStrategy, screenshotHeight: number, logger: ReturnType<Context['logger']>, debugMode: boolean) {
-  await page.addStyleTag({ content: strategy.cleanupCss })
+async function measureRenderedContentHeight(page: Page, selector: string): Promise<number> {
+  return page.evaluate((selector) => {
+    const container = document.querySelector(selector)
+    if (!container) return 0
 
-  const contentArea = await page.$(strategy.screenshotSelector)
-  if (!contentArea) {
-    throw new Error(`无法找到截图区域 ${strategy.screenshotSelector}。`)
+    const containerRect = container.getBoundingClientRect()
+    let maxBottom = containerRect.top
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+    let node: Node | null
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue
+      const parent = node.parentElement
+      if (!parent) continue
+      const style = window.getComputedStyle(parent)
+      if (style.display === 'none' || style.visibility === 'hidden' || Number.parseFloat(style.opacity || '1') <= 0) continue
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      const rect = range.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0 && rect.bottom > maxBottom) {
+        maxBottom = rect.bottom
+      }
+    }
+
+    const mediaNodes = container.querySelectorAll('img, video, svg, canvas')
+    for (let i = 0; i < mediaNodes.length; i++) {
+      const el = mediaNodes[i]
+      if (el instanceof HTMLImageElement && el.complete && el.naturalWidth === 0) continue
+      const style = window.getComputedStyle(el)
+      if (style.display === 'none' || style.visibility === 'hidden' || Number.parseFloat(style.opacity || '1') <= 0) continue
+      const rect = el.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0 && rect.bottom > maxBottom) {
+        maxBottom = rect.bottom
+      }
+    }
+
+    if (maxBottom <= containerRect.top) return 0
+    return Math.ceil(maxBottom - containerRect.top) + 24
+  }, selector)
+}
+
+async function captureContentScreenshot(page: Page, strategy: FrontendStrategy, config: Config, logger: ReturnType<Context['logger']>) {
+  const { width, screenshotHeight, debugMode } = config
+  const styleHandle = await page.addStyleTag({ content: strategy.cleanupCss })
+  let viewportExpanded = false
+  try {
+    let contentArea = await page.$(strategy.screenshotSelector)
+    if (!contentArea) {
+      throw new Error(`无法找到截图区域 ${strategy.screenshotSelector}。`)
+    }
+
+    let boundingBox = await contentArea.boundingBox()
+    if (!boundingBox || boundingBox.width <= 0 || boundingBox.height <= 0) {
+      throw new Error(`无法获取截图区域 ${strategy.screenshotSelector} 的边界框。`)
+    }
+
+    let maxVisibleHeight = Number.POSITIVE_INFINITY
+    if (strategy.mode === 'new') {
+      // New Tieba wraps replies in a 100vh virtual-scrolling container (.pc-pb-box).
+      // Expand the viewport so 100vh and the virtual list naturally render the full first page.
+      const desiredHeight = screenshotHeight > 0 ? Math.min(boundingBox.height, screenshotHeight) : boundingBox.height
+      const targetViewportHeight = Math.min(Math.max(Math.ceil(boundingBox.y + desiredHeight + 100), 1080), 8000)
+      if (targetViewportHeight > 1080) {
+        await page.setViewport({ width, height: targetViewportHeight })
+        viewportExpanded = true
+        await wait(600)
+        await waitForContainerImages(page, strategy.screenshotSelector)
+        contentArea = await page.$(strategy.screenshotSelector)
+        if (!contentArea) {
+          throw new Error(`无法找到截图区域 ${strategy.screenshotSelector}。`)
+        }
+        boundingBox = await contentArea.boundingBox()
+        if (!boundingBox || boundingBox.width <= 0 || boundingBox.height <= 0) {
+          throw new Error(`无法获取截图区域 ${strategy.screenshotSelector} 的边界框。`)
+        }
+      }
+      maxVisibleHeight = Math.max(targetViewportHeight - boundingBox.y, 1)
+    }
+
+    let effectiveHeight = boundingBox.height
+    if (strategy.mode === 'new') {
+      const renderedHeight = await measureRenderedContentHeight(page, strategy.screenshotSelector)
+      if (renderedHeight > 0 && renderedHeight < effectiveHeight) {
+        effectiveHeight = renderedHeight
+      }
+      effectiveHeight = Math.min(effectiveHeight, maxVisibleHeight)
+    }
+
+    const clip = {
+      x: boundingBox.x,
+      y: boundingBox.y,
+      width: boundingBox.width,
+      height: screenshotHeight > 0 ? Math.min(screenshotHeight, effectiveHeight) : effectiveHeight,
+    }
+
+    clip.height = Math.max(clip.height, 1)
+    logDebug(logger, debugMode, '截图边界: mode=%s anchor=%s rawHeight=%d contentHeight=%d finalHeight=%d', strategy.mode, 'container', Math.round(boundingBox.height), Math.round(effectiveHeight), Math.round(clip.height))
+    return await page.screenshot({ clip })
+  } catch (error) {
+    await styleHandle.evaluate(el => el.remove()).catch(() => {})
+    if (viewportExpanded) {
+      await page.setViewport({ width, height: 1080 }).catch(() => {})
+    }
+    throw error
   }
-
-  const boundingBox = await contentArea.boundingBox()
-  if (!boundingBox) {
-    throw new Error(`无法获取截图区域 ${strategy.screenshotSelector} 的边界框。`)
-  }
-
-  const clip = {
-    x: boundingBox.x,
-    y: boundingBox.y,
-    width: boundingBox.width,
-    height: screenshotHeight > 0 ? Math.min(screenshotHeight, boundingBox.height) : boundingBox.height,
-  }
-
-  clip.height = Math.max(clip.height, 1)
-  logDebug(logger, debugMode, '截图边界: mode=%s anchor=%s contentHeight=%d finalHeight=%d', strategy.mode, 'container', Math.round(boundingBox.height), Math.round(clip.height))
-  return page.screenshot({ clip })
 }
 
 async function parseWithStrategy(page: Page, strategy: FrontendStrategy, config: Config, logger: ReturnType<Context['logger']>) {
@@ -422,11 +532,11 @@ async function parseWithStrategy(page: Page, strategy: FrontendStrategy, config:
     throw new Error(`未检测到 ${strategy.mode} 版页面的关键节点。`)
   }
 
-  await scrollPageForLazyContent(page)
+  await scrollPageForLazyContent(page, strategy.mode)
   const data = await strategy.extract(page, config)
   logDebug(logger, config.debugMode, '使用 %s 版前端解析成功：标题=%s, 文本长度=%d, 图片数=%d, 视频=%s', strategy.mode, !!data.postTitle, data.firstPostText.length, data.imageUrls.length, !!data.videoUrl)
 
-  const imageBuffer = await captureContentScreenshot(page, strategy, config.screenshotHeight, logger, config.debugMode)
+  const imageBuffer = await captureContentScreenshot(page, strategy, config, logger)
   return { mode: strategy.mode, data, imageBuffer }
 }
 
@@ -435,9 +545,27 @@ async function parseTiebaPage(page: Page, config: Config, logger: ReturnType<Con
   if (!resolved && await waitForSelectors(page, NEW_FRONTEND_PAGE_SELECTORS, 4000)) resolved = 'new'
   if (!resolved && await waitForSelectors(page, OLD_FRONTEND.readySelectors, 4000)) resolved = 'old'
 
-  logDebug(logger, config.debugMode, '检测到当前贴吧前端: %s', resolved || 'unknown')
+  logDebug(logger, config.debugMode, '检测到当前贴吧前端: %s (配置偏好: %s)', resolved || 'unknown', config.frontendMode || 'new')
   if (resolved === 'old') return parseWithStrategy(page, OLD_FRONTEND, config, logger)
   if (!resolved) throw new Error('未能识别当前贴吧页面结构。')
+
+  if (config.frontendMode === 'old') {
+    logDebug(logger, config.debugMode, '当前为新版前端，按配置优先尝试切回旧版。')
+    if (await switchToOldFrontend(page, logger, config.debugMode)) {
+      try {
+        return await parseWithStrategy(page, OLD_FRONTEND, config, logger)
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        logDebug(logger, config.debugMode, '旧版解析失败，检查是否可回退新版：%s', reason)
+        if (await hasSelectors(page, NEW_FRONTEND.readySelectors)) {
+          return parseWithStrategy(page, NEW_FRONTEND, config, logger)
+        }
+        throw error
+      }
+    }
+    logDebug(logger, config.debugMode, '切回旧版失败，自动回退使用新版前端直接解析。')
+    return parseWithStrategy(page, NEW_FRONTEND, config, logger)
+  }
 
   try {
     return await parseWithStrategy(page, NEW_FRONTEND, config, logger)
