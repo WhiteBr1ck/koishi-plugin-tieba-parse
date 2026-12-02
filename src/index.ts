@@ -105,7 +105,53 @@ const OLD_FRONTEND: FrontendStrategy = {
   },
 }
 
-const NEW_FRONTEND_READY_SELECTORS = ['.center-content', '.pb-title']
+const NEW_FRONTEND_PAGE_SELECTORS = ['.center-content .pb-title']
+
+const NEW_FRONTEND: FrontendStrategy = {
+  mode: 'new',
+  screenshotSelector: '.center-content',
+  readySelectors: [...NEW_FRONTEND_PAGE_SELECTORS, '.center-content .pb-content-wrap'],
+  cleanupCss: `.center-content .action-bar-warp, .center-content .pc-pb-first-floor-interactive { display: none !important; }`,
+  async extract(page, cfg) {
+    const data = await page.evaluate((cfg) => {
+      const result = { postTitle: '', firstPostText: '', imageUrls: [] as string[], videoUrl: '' }
+      const root = document.querySelector('.center-content')
+      if (!root) return result
+
+      const content = root.querySelector<HTMLElement>('.pb-content-wrap')
+      if (!content) return result
+
+      if (cfg.showTitle) {
+        result.postTitle = root.querySelector('.pb-title')?.textContent || ''
+      }
+      if (cfg.extractFirstPostText) {
+        result.firstPostText = content.innerText
+      }
+      if (cfg.extractFirstPostImages) {
+        const images = content.querySelectorAll<HTMLImageElement>('img:not(.emoji-img)')
+        result.imageUrls = Array.from(images, image => image.dataset.src || image.currentSrc || image.src)
+          .filter(Boolean)
+          .flatMap(url => {
+            try {
+              const link = new URL(url, location.href)
+              return /^https?:$/.test(link.protocol) ? [link.href] : []
+            } catch {
+              return []
+            }
+          })
+      }
+      if (cfg.extractFirstPostVideo) {
+        const video = content.querySelector('video')
+        if (video) {
+          const urls = [video.currentSrc, video.src, video.querySelector<HTMLSourceElement>('source[src]')?.src]
+          result.videoUrl = urls.find(url => /^https?:\/\//i.test(url || '')) || ''
+        }
+      }
+      return result
+    }, cfg)
+    return normalizeExtractedData(data)
+  },
+}
 
 function formatCookie(cookies: any[]): string {
   return cookies.map(c => `${c.name}=${c.value}`).join('; ')
@@ -172,7 +218,7 @@ async function detectFrontend(page: Page): Promise<ResolvedFrontend | null> {
     return 'old'
   }
 
-  if (await hasSelectors(page, NEW_FRONTEND_READY_SELECTORS)) {
+  if (await hasSelectors(page, NEW_FRONTEND_PAGE_SELECTORS)) {
     return 'new'
   }
 
@@ -385,50 +431,24 @@ async function parseWithStrategy(page: Page, strategy: FrontendStrategy, config:
 }
 
 async function parseTiebaPage(page: Page, config: Config, logger: ReturnType<Context['logger']>) {
-  const resolved = await detectFrontend(page)
-  logDebug(logger, config.debugMode, '检测到当前贴吧前端: %s', resolved || 'unknown')
+  let resolved = await detectFrontend(page)
+  if (!resolved && await waitForSelectors(page, NEW_FRONTEND_PAGE_SELECTORS, 4000)) resolved = 'new'
+  if (!resolved && await waitForSelectors(page, OLD_FRONTEND.readySelectors, 4000)) resolved = 'old'
 
-  let lastError: unknown
+  logDebug(logger, config.debugMode, '检测到当前贴吧前端: %s', resolved || 'unknown')
+  if (resolved === 'old') return parseWithStrategy(page, OLD_FRONTEND, config, logger)
+  if (!resolved) throw new Error('未能识别当前贴吧页面结构。')
 
   try {
-    if (resolved === 'old') {
-      logDebug(logger, config.debugMode, '识别为旧版前端，直接解析。')
-      return parseWithStrategy(page, OLD_FRONTEND, config, logger)
-    }
-
-    if (resolved === 'new') {
-      logDebug(logger, config.debugMode, '识别为新版前端，准备切回旧版。')
-      const switched = await switchToOldFrontend(page, logger, config.debugMode)
-      if (!switched) {
-        throw new Error('未找到切换到旧版前端的入口，或切换未生效。')
-      }
-      return parseWithStrategy(page, OLD_FRONTEND, config, logger)
-    }
-
-    const readyNew = await waitForSelectors(page, NEW_FRONTEND_READY_SELECTORS, 4000)
-    if (readyNew) {
-      logDebug(logger, config.debugMode, '延迟识别为新版前端，准备切回旧版。')
-      const switched = await switchToOldFrontend(page, logger, config.debugMode)
-      if (!switched) {
-        throw new Error('未找到切换到旧版前端的入口，或切换未生效。')
-      }
-      return parseWithStrategy(page, OLD_FRONTEND, config, logger)
-    }
-
-    const readyOld = await waitForSelectors(page, OLD_FRONTEND.readySelectors, 4000)
-    if (readyOld) {
-      logDebug(logger, config.debugMode, '延迟识别为旧版前端。')
-      return parseWithStrategy(page, OLD_FRONTEND, config, logger)
-    }
+    return await parseWithStrategy(page, NEW_FRONTEND, config, logger)
   } catch (error) {
-    lastError = error
-    if (config.debugMode) {
-      const reason = error instanceof Error ? error.message : String(error)
-      logger.warn('贴吧页面解析失败：%s', reason)
+    const reason = error instanceof Error ? error.message : String(error)
+    logDebug(logger, config.debugMode, '新版解析失败，尝试切回旧版：%s', reason)
+    if (await switchToOldFrontend(page, logger, config.debugMode)) {
+      return parseWithStrategy(page, OLD_FRONTEND, config, logger)
     }
+    throw error
   }
-
-  throw lastError || new Error('未能识别当前贴吧页面结构。')
 }
 
 export function apply(ctx: Context, config: Config) {
